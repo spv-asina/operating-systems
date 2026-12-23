@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <memory>
+#include <vector>
 #include <poll.h>
 #include <semaphore.h>
 #include <signal.h>
@@ -20,7 +21,14 @@ inline std::string id_for(pid_t pid){return "/shilov_os_"+std::to_string(getuid(
 inline std::string path_for(pid_t pid){return "/tmp"+id_for(pid);}
 inline timespec deadline(){timespec t{};clock_gettime(CLOCK_REALTIME,&t);t.tv_sec+=5;return t;}
 inline void wait_fd(int fd,short events){pollfd p{fd,events,0};int n;do{n=poll(&p,1,timeout_ms);}while(n<0&&errno==EINTR);if(n==0)throw std::runtime_error("IPC timeout");check(n>0,"poll");if(!(p.revents&events))throw std::runtime_error("IPC endpoint closed");}
-struct Message { uint32_t type=0; uint32_t length=0; char text[1000]{}; };
+struct Message {
+    uint32_t type=0;
+    uint32_t length=0;
+    uint64_t sent_ns=0;
+    uint64_t sequence=0;
+    uint32_t sender=0;
+    char text[1000]{};
+};
 static_assert(sizeof(Message)<=4096);
 inline Message make_message(uint32_t type,const std::string& s){if(s.size()>sizeof(Message::text))throw std::runtime_error("message too long (1000 bytes)");Message m{};m.type=type;m.length=s.size();std::memcpy(m.text,s.data(),s.size());return m;}
 inline std::string content(const Message& m){if(m.length>sizeof(m.text)||m.type<1||m.type>4)throw std::runtime_error("invalid message");return std::string(m.text,m.length);}
@@ -63,3 +71,14 @@ inline volatile sig_atomic_t stopping=0;
 inline void stop_handler(int){stopping=1;}
 inline void setup_stop(){struct sigaction a{};a.sa_handler=stop_handler;sigemptyset(&a.sa_mask);check(sigaction(SIGTERM,&a,nullptr)==0,"sigaction");check(sigaction(SIGINT,&a,nullptr)==0,"sigaction");signal(SIGPIPE,SIG_IGN);}
 inline std::string line_for(const std::string& sender,uint32_t kind,const std::string& text){return sender+(kind==2?" [private]: ":": ")+text;}
+
+// CLOCK_MONOTONIC is shared by the independent processes on this Linux host.
+Message stamp_message(uint32_t type,const std::string& text,uint32_t sender,uint64_t sequence);
+Message forward_message(const Message& source,const std::string& line);
+class ChatHistory {
+    std::vector<Message> messages;
+public:
+    bool insert(const Message& m);
+    std::string render() const;
+};
+void print_chat(const std::string& line,const std::string& history,bool reordered);
