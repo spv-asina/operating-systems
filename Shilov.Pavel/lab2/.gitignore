@@ -1,0 +1,7 @@
+/host_mq
+/host_fifo
+/host_sock
+/client_mq
+/client_fifo
+/client_sock
+/build/

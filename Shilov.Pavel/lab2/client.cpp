@@ -1,0 +1,7 @@
+#include "common.hpp"
+#include <iostream>
+#include <sstream>
+int main(int argc,char** argv){try{if(argc!=2){std::cerr<<"Usage: "<<argv[0]<<" HOST_PID\n";return 2;}size_t pos=0;long v=std::stol(argv[1],&pos);if(pos!=std::strlen(argv[1])||v<=1||v>2147483647)throw std::runtime_error("invalid host pid");pid_t pid=static_cast<pid_t>(v);setup_stop();SessionLock session(pid,false);Channel channel(pid,false);check(kill(pid,SIGUSR1)==0,"handshake");auto start=std::chrono::steady_clock::now();bool ready=false,input=true;std::cout<<"Waiting for host..."<<std::endl;
+while(!stopping){Message m;while(channel.receive(m)){auto s=content(m);std::cout<<s<<std::endl;if(m.type==4)return 0;ready=true;}if(!ready){if(std::chrono::steady_clock::now()-start>=std::chrono::seconds(5))throw std::runtime_error("handshake timeout");usleep(20000);continue;}if(kill(pid,0)<0&&errno==ESRCH)throw std::runtime_error("host exited");pollfd p{STDIN_FILENO,POLLIN,0};if(input&&poll(&p,1,20)>0&&(p.revents&(POLLIN|POLLHUP))){std::string line;if(!std::getline(std::cin,line)){input=false;continue;}if(line=="/q"){channel.send(make_message(4,"Bye"));return 0;}if(!line.empty()){bool priv=line.rfind("/p ",0)==0;auto text=priv?line.substr(3):line;try{validate_user_text(text);}catch(const std::exception& e){std::cerr<<e.what()<<std::endl;continue;}channel.send(make_message(priv?2:1,text));}}else usleep(10000);}
+try{if(ready)channel.send(make_message(4,"Bye"));}catch(...){}return 0;
+}catch(const std::exception& e){std::cerr<<e.what()<<std::endl;return 1;}}
