@@ -16,5 +16,15 @@ config=$(realpath -m -- "$config")
 ( flock -x 9; printf '%s %s %s%s\n' "$date_arg" "$time_arg" "$flag" "$*" >> "$config" ) 9>"$config.write.lock"
 if [[ -f $config.pid ]]; then
     read -r pid < "$config.pid"
-    if [[ $pid =~ ^[0-9]+$ && $pid -gt 1 && -e /proc/$pid/exe ]] && [[ $(basename "$(readlink "/proc/$pid/exe")") == reminder ]]; then kill -HUP "$pid" || true; fi
+    if [[ $pid =~ ^[0-9]+$ && $pid -gt 1 && -e /proc/$pid/exe ]]; then
+        exe=$(readlink "/proc/$pid/exe" || true)
+        exe=${exe% (deleted)}
+        recorded_start=$(cat "$config.pid.start" 2>/dev/null || true)
+        stat=$(cat "/proc/$pid/stat" 2>/dev/null || true)
+        stat=${stat##*) }
+        current_start=$(awk '{print $20}' <<< "$stat")
+        if [[ $(basename "$exe") == reminder && -n $current_start && ( -z $recorded_start || $recorded_start == "$current_start" ) ]]; then
+            kill -HUP "$pid" || true
+        fi
+    fi
 fi

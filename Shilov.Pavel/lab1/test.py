@@ -7,7 +7,7 @@ with tempfile.TemporaryDirectory() as d:
     env = dict(os.environ, REMINDER_CONFIG=str(cfg), REMINDER_TEST_LOG=str(log), REMINDER_POLL_SECONDS='1')
     def start():
         subprocess.run([str(root/'reminder'), str(cfg)], env=env, check=True, timeout=10)
-        return int(pidfile.read_text())
+        return int(pidfile.read_text().splitlines()[0])
     def wait_for(pred):
         deadline = time.monotonic()+8
         while time.monotonic()<deadline:
@@ -21,14 +21,30 @@ with tempfile.TemporaryDirectory() as d:
         if flag: args.append(flag)
         subprocess.run(args+[text], env=env, check=True)
     def lines(): return log.read_text().splitlines() if log.exists() else []
+    def alive(pid):
+        try:
+            state=pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[0]
+            return state not in ('Z','X')
+        except FileNotFoundError: return False
     pid=start()
     try:
+        now=datetime.datetime.now()
+        if now.second>38: time.sleep(61-now.second)
         add('one shot'); wait_for(lambda:'one shot' in lines())
         add('hourly','-h'); wait_for(lambda:'hourly' in lines())
-        time.sleep(2); assert lines().count('one shot')==1 and lines().count('hourly')==1
-        cfg.write_text('broken line\n'); os.kill(pid,signal.SIGHUP); time.sleep(.4); assert pidfile.exists()
-        cfg.write_text('# clean\n'); replacement=start(); assert replacement!=pid; pid=replacement
+        time.sleep(1.2); assert lines().count('one shot')==1 and lines().count('hourly')==1
+        os.kill(pid,signal.SIGTERM); wait_for(lambda:not pidfile.exists() and not alive(pid))
+        pid=start(); time.sleep(1.2)
+        assert lines().count('one shot')==1 and lines().count('hourly')==1, lines()
+        old=pid
+        subprocess.run([str(root/'build.sh')],check=True)
+        assert alive(old), 'old daemon stopped during rebuild'
+        assert os.readlink(f'/proc/{old}/exe').endswith(' (deleted)'), 'test must replace running executable'
+        pid=start(); assert pid!=old; wait_for(lambda:not alive(old))
+        time.sleep(1.2); assert lines().count('one shot')==1 and lines().count('hourly')==1, lines()
         add('new instance'); wait_for(lambda:'new instance' in lines())
-        os.kill(pid,signal.SIGTERM); wait_for(lambda:not pidfile.exists()); print('lab1: PASS (start, reload, notification, duplicate suppression, invalid reload, replacement, stop)')
+        cfg.write_text('broken line\n'); os.kill(pid,signal.SIGHUP); time.sleep(.4); assert pidfile.exists()
+        os.kill(pid,signal.SIGTERM); wait_for(lambda:not pidfile.exists() and not alive(pid))
+        print('lab1: PASS (reload, notification, restart persistence, rebuilt executable replacement, invalid reload, stop)')
     finally:
-        if pidfile.exists(): os.kill(int(pidfile.read_text()),signal.SIGTERM)
+        if pidfile.exists(): os.kill(int(pidfile.read_text().splitlines()[0]),signal.SIGTERM)

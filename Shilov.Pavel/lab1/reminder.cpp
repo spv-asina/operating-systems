@@ -63,18 +63,63 @@ std::vector<Event> read_config(const fs::path& path) {
 }
 
 class Daemon {
-    fs::path config, pidfile, lockfile;
+    fs::path config, pidfile, lockfile, instancefile, statefile, identityfile;
     std::vector<Event> events;
     std::map<std::string,std::time_t> delivered;
     int interval = 10;
     Daemon() = default;
-    static bool running(pid_t pid) {
-        if (pid <= 1) return false;
+    static std::string process_start(pid_t pid) {
+        if (pid <= 1) return {};
+        std::ifstream in("/proc/" + std::to_string(pid) + "/stat");
+        std::string line, field;
+        std::getline(in, line);
+        auto end = line.rfind(')');
+        if (end == std::string::npos) return {};
+        std::istringstream stat(line.substr(end + 2));
+        for (int i = 3; i <= 22; ++i) {
+            if (!(stat >> field) || (i == 3 && (field == "Z" || field == "X"))) return {};
+        }
+        return field;
+    }
+    static std::string executable(pid_t pid) {
         std::error_code ec;
-        auto exe = fs::read_symlink("/proc/" + std::to_string(pid) + "/exe", ec);
-        if (ec) return false;
-        auto self = fs::read_symlink("/proc/self/exe", ec);
-        return !ec && exe == self;
+        std::string name = fs::read_symlink("/proc/" + std::to_string(pid) + "/exe", ec).string();
+        if (ec) return {};
+        const std::string deleted = " (deleted)";
+        if (name.size() >= deleted.size() && name.compare(name.size()-deleted.size(), deleted.size(), deleted) == 0)
+            name.resize(name.size()-deleted.size());
+        return name;
+    }
+    static struct flock instance_lock() {
+        struct flock l{}; l.l_type = F_WRLCK; l.l_whence = SEEK_SET; return l;
+    }
+    static pid_t lock_owner(int fd) {
+        auto l = instance_lock();
+        if (fcntl(fd, F_GETLK, &l) < 0) throw std::runtime_error("cannot inspect instance lock");
+        return l.l_type == F_UNLCK ? 0 : l.l_pid;
+    }
+    void load_state() {
+        delivered.clear();
+        if (!fs::exists(statefile)) return;
+        std::ifstream in(statefile);
+        if (!in) throw std::runtime_error("cannot read notification state");
+        std::string key;
+        std::time_t due;
+        while (in >> std::ws && in.peek() != EOF) {
+            if (!(in >> std::quoted(key) >> due)) throw std::runtime_error("invalid notification state");
+            delivered[key] = due;
+        }
+        if (in.bad()) throw std::runtime_error("cannot read notification state");
+    }
+    void save_state() {
+        auto temp = statefile.string() + ".tmp";
+        {
+            std::ofstream out(temp, std::ios::trunc);
+            for (const auto& entry : delivered) out << std::quoted(entry.first) << ' ' << entry.second << '\n';
+            out.close();
+            if (!out) throw std::runtime_error("cannot write notification state");
+        }
+        if (rename(temp.c_str(), statefile.c_str()) < 0) throw std::runtime_error("cannot replace notification state");
     }
     void notify(const Event& e) {
         syslog(LOG_INFO, "Reminder: %s", e.text.c_str());
@@ -100,7 +145,16 @@ class Daemon {
             if (now-due >= 60) continue;
             auto it = delivered.find(e.key);
             if (it != delivered.end() && it->second >= due) continue;
-            notify(e); delivered[e.key] = due;
+            const bool had_value = it != delivered.end();
+            const auto previous = had_value ? it->second : 0;
+            delivered[e.key] = due;
+            try { save_state(); }
+            catch (const std::exception& error) {
+                if (had_value) delivered[e.key] = previous; else delivered.erase(e.key);
+                syslog(LOG_ERR, "%s", error.what());
+                continue;
+            }
+            notify(e);
         }
     }
     void install_signals() {
@@ -121,7 +175,7 @@ class Daemon {
             if (!stop_requested && !reload_requested) nanosleep(&delay,nullptr);
         }
         syslog(LOG_INFO,"daemon stopped");
-        std::error_code ec; fs::remove(pidfile,ec);
+        std::error_code ec; fs::remove(pidfile,ec); fs::remove(identityfile,ec);
         closelog();
     }
 public:
@@ -130,35 +184,57 @@ public:
     static Daemon& instance() { static Daemon daemon; return daemon; }
     int start(const fs::path& cfg) {
         config=fs::canonical(cfg); pidfile=config.string()+".pid"; lockfile=config.string()+".lock";
+        instancefile=config.string()+".instance.lock"; statefile=config.string()+".state"; identityfile=config.string()+".pid.start";
         events=read_config(config);
         if (const char* value=std::getenv("REMINDER_POLL_SECONDS")) { int i=std::stoi(value); if(i>0 && i<=10) interval=i; }
         int lock=open(lockfile.c_str(),O_CREAT|O_RDWR|O_CLOEXEC,0600);
         if(lock<0 || flock(lock,LOCK_EX)<0) throw std::runtime_error("cannot lock startup");
-        pid_t previous=0;
-        {std::ifstream in(pidfile); in>>previous;}
-        if(running(previous)) {
-            if(kill(previous,SIGTERM)<0 && errno!=ESRCH) throw std::runtime_error("cannot terminate previous instance");
-            for(int i=0;i<100 && running(previous);++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            if(running(previous)) throw std::runtime_error("previous instance did not exit");
+        int instance=open(instancefile.c_str(),O_CREAT|O_RDWR|O_CLOEXEC,0600);
+        if(instance<0) throw std::runtime_error("cannot open instance lock");
+        pid_t recorded=0; std::string recorded_start;
+        {std::ifstream in(pidfile); in>>recorded;}
+        {std::ifstream in(identityfile); in>>recorded_start;}
+        pid_t previous=lock_owner(instance);
+        if (!previous && recorded>1) {
+            const auto exe=executable(recorded);
+            const auto start=process_start(recorded);
+            if (!exe.empty() && exe==executable(getpid()) && !start.empty() &&
+                (recorded_start.empty() || recorded_start==start)) previous=recorded;
         }
+        if(previous>1) {
+            const auto start=process_start(previous);
+            if(!start.empty()) {
+                if(kill(previous,SIGTERM)<0 && errno!=ESRCH) throw std::runtime_error("cannot terminate previous instance");
+                for(int i=0;i<240 && process_start(previous)==start;++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                if(process_start(previous)==start) throw std::runtime_error("previous instance did not exit");
+            }
+        }
+        if(lock_owner(instance)!=0) throw std::runtime_error("instance lock is still held");
         int ready[2]; if(pipe(ready)<0) throw std::runtime_error("pipe failed");
         pid_t child=fork(); if(child<0) throw std::runtime_error("fork failed");
         if(child>0) {
             close(ready[1]); char state=0; ssize_t got;
             do { got=read(ready[0],&state,1); } while(got<0 && errno==EINTR);
-            close(ready[0]); close(lock);
+            close(ready[0]); close(lock); close(instance);
             if(got!=1 || state!='1') { std::cerr<<"daemon startup failed\n"; return 1; }
             std::cout<<"daemon started: "<<child<<'\n'; return 0;
         }
         close(ready[0]);
         openlog("shilov-reminder",LOG_PID,LOG_DAEMON);
+        bool owns_instance=false;
         try {
+            auto lifetime=instance_lock();
+            if(fcntl(instance,F_SETLK,&lifetime)<0) throw std::runtime_error("cannot acquire instance lock");
+            owns_instance=true;
             if(setsid()<0 || chdir("/")<0) throw std::runtime_error("daemonization failed");
             umask(077);
             int fd=open("/dev/null",O_RDWR); if(fd<0) throw std::runtime_error("cannot open /dev/null");
             for(int i=0;i<3;++i) if(dup2(fd,i)<0) throw std::runtime_error("dup2 failed");
             if(fd>2) close(fd);
             install_signals();
+            load_state();
+            {std::ofstream out(identityfile); out<<process_start(getpid())<<'\n'; if(!out) throw std::runtime_error("cannot write process identity");}
             {std::ofstream out(pidfile); out<<getpid()<<'\n'; if(!out) throw std::runtime_error("cannot write PID");}
             syslog(LOG_INFO,"daemon started; config=%s",config.c_str());
             char state='1'; if(write(ready[1],&state,1)!=1) throw std::runtime_error("startup notification failed");
@@ -166,7 +242,7 @@ public:
             loop(); _exit(0);
         } catch(const std::exception& e) {
             syslog(LOG_ERR,"%s",e.what());
-            std::error_code ec; fs::remove(pidfile,ec); close(ready[1]); close(lock); closelog(); _exit(1);
+            std::error_code ec; if(owns_instance) { fs::remove(pidfile,ec); fs::remove(identityfile,ec); } close(ready[1]); close(lock); close(instance); closelog(); _exit(1);
         }
     }
 };
